@@ -2,6 +2,9 @@
 #include <FIFO.h>
 #include <unity.h>
 #include <set>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using namespace std;
 
@@ -163,6 +166,92 @@ void test_fifo_skip_empty()
 void setUp() {}
 void tearDown() {}
 
+void test_fifo_size_prefix_roundtrip(void)
+{
+    f.flush();
+    f.pushSize(0x1234);
+    TEST_ASSERT_EQUAL(2, f.size());
+    TEST_ASSERT_EQUAL_HEX16(0x1234, f.peekSize());
+    TEST_ASSERT_EQUAL_HEX16(0x1234, f.popSize());
+    TEST_ASSERT_EQUAL(0, f.size());
+}
+
+// Two threads share one FIFO and take lock()/unlock() around every access, as the FIFO contract requires.
+// Run under env:native-tsan this fails if the lock is missing or does not actually exclude the other thread.
+// A broken lock can corrupt the FIFO so the consumer never sees all the data, so both threads give up at a
+// deadline and the test fails instead of hanging.
+void test_fifo_threaded_locked(void)
+{
+    static FIFO<64> shared; // small, so it runs full and empty many times
+    static const int total = 20000;
+    static int received;
+    static bool inOrder;
+    static std::atomic<bool> stalled;
+    static std::chrono::steady_clock::time_point deadline;
+    received = 0;
+    inOrder = true;
+    stalled = false;
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    shared.flush();
+
+    std::thread producer([]() {
+        for (int i = 0; i < total && !stalled;)
+        {
+            bool pushed = false;
+            shared.lock();
+            if (shared.free() >= 2)
+            {
+                shared.pushSize((uint16_t)i);
+                pushed = true;
+            }
+            shared.unlock();
+            if (pushed)
+                i++;
+            else if (std::chrono::steady_clock::now() > deadline)
+                stalled = true;
+            else
+                std::this_thread::yield();
+        }
+    });
+    std::thread consumer([]() {
+        int count = 0;
+        bool ordered = true;
+        while (count < total && !stalled)
+        {
+            bool popped = false;
+            uint16_t value = 0;
+            shared.lock();
+            if (shared.size() >= 2)
+            {
+                value = shared.popSize();
+                popped = true;
+            }
+            shared.unlock();
+            if (popped)
+            {
+                ordered = ordered && (value == (uint16_t)count);
+                count++;
+            }
+            else if (std::chrono::steady_clock::now() > deadline)
+                stalled = true;
+            else
+                std::this_thread::yield();
+        }
+        // Publish the results under the lock; the main thread reads them only after join()
+        shared.lock();
+        received = count;
+        inOrder = ordered;
+        shared.unlock();
+    });
+    producer.join();
+    consumer.join();
+
+    TEST_ASSERT_FALSE_MESSAGE(stalled, "FIFO made no progress before the deadline");
+    TEST_ASSERT_EQUAL(total, received);
+    TEST_ASSERT_TRUE(inOrder);
+    TEST_ASSERT_EQUAL(0, shared.size());
+}
+
 int main(int argc, char **argv)
 {
     UNITY_BEGIN();
@@ -174,6 +263,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_fifo_skip_wraparound);
     RUN_TEST(test_fifo_skip_zero);
     RUN_TEST(test_fifo_skip_empty);
+    RUN_TEST(test_fifo_size_prefix_roundtrip);
+    RUN_TEST(test_fifo_threaded_locked);
     UNITY_END();
 
     return 0;

@@ -34,6 +34,10 @@
 #include "targets.h"
 #include "logging.h"
 
+#if defined(TARGET_NATIVE)
+#include <mutex>
+#endif
+
 /**
  * @brief A FIFO which can be made thread/SMP safe using coarse-grained locking via `lock`/`unlock` methods.
  *
@@ -52,6 +56,9 @@ private:
     uint32_t numElements = 0;
 #if defined(PLATFORM_ESP32)
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+#elif defined(TARGET_NATIVE)
+    // Host builds need a real lock so threaded tests (and ThreadSanitizer) exercise the locking contract
+    std::mutex mux;
 #endif
 
 public:
@@ -65,7 +72,8 @@ public:
         portENTER_CRITICAL(&mux);
     #elif defined(PLATFORM_ESP8266)
         noInterrupts();
-    #else
+    #elif defined(TARGET_NATIVE)
+        mux.lock();
     #endif
     }
 
@@ -78,7 +86,8 @@ public:
         portEXIT_CRITICAL(&mux);
     #elif defined(PLATFORM_ESP8266)
         interrupts();
-    #else
+    #elif defined(TARGET_NATIVE)
+        mux.unlock();
     #endif
     }
 
@@ -252,7 +261,10 @@ public:
     {
         if (size() > 1)
         {
-            return (uint16_t)pop() + ((uint16_t)pop() << 8);
+            // Two statements: the order in which the operands of '+' are evaluated is unspecified
+            const uint16_t low = pop();
+            const uint16_t high = pop();
+            return low + (high << 8);
         }
         return 0;
     }
