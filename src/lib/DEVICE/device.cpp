@@ -3,6 +3,7 @@
 #include "logging.h"
 #include "helpers.h"
 #include "device.h"
+#include "deviceEvents.h"
 
 ///////////////////////////////////////
 // Even though we aren't using anything this keeps the PIO dependency analyzer happy!
@@ -24,12 +25,16 @@
 #define MULTICORE (SOC_CPU_CORES_NUM > 1)
 #endif
 
+#if MULTICORE
+#include <atomic>
+#endif
+
 ///////////////////////////////////////
 
 static device_affinity_t *uiDevices;
 static uint8_t deviceCount;
 
-static uint32_t eventFired[2] = {0, 0};
+static DeviceEventMailbox eventMailbox;
 static bool lastModelMatch[2] = {false, false};
 
 static unsigned long deviceTimeout[16] = {0};
@@ -38,6 +43,8 @@ static unsigned long deviceTimeout[16] = {0};
 static TaskHandle_t xDeviceTask = nullptr;
 static SemaphoreHandle_t semCore0Begin = nullptr;
 static SemaphoreHandle_t semCore0Complete = nullptr;
+// Set by CORE 0 once its devicesInit() and devicesStart() have run
+static std::atomic<bool> core0SetupComplete{false};
 [[noreturn]] static void deviceTask(void *pvArgs);
 #define CURRENT_CORE  xPortGetCoreID()
 #else
@@ -127,13 +134,27 @@ void devicesStop()
 
 void devicesTriggerEvent(uint32_t events)
 {
-    eventFired[0] |= events;
-    eventFired[1] |= events;
+    eventMailbox.post(events);
     #if MULTICORE
     // Break the wait in deviceTask's loop. Don't do this if all the deviceStart()s haven't completed
     // or this will trigger CORE 0's interlocking startup to progress too early
-    if (semCore0Complete == nullptr)
-        xSemaphoreGive(semCore0Begin);
+    if (core0SetupComplete)
+    {
+        // Events are also triggered from ISRs, e.g. setConnectionState() in the radio RX path
+        if (xPortInIsrContext())
+        {
+            BaseType_t higherPriorityTaskWoken = pdFALSE;
+            xSemaphoreGiveFromISR(semCore0Begin, &higherPriorityTaskWoken);
+            if (higherPriorityTaskWoken)
+            {
+                portYIELD_FROM_ISR();
+            }
+        }
+        else
+        {
+            xSemaphoreGive(semCore0Begin);
+        }
+    }
     #endif
 }
 
@@ -143,8 +164,7 @@ static int _devicesUpdate(unsigned long now)
     const int32_t coreMulti = (core == -1) ? 0 : core;
 
     bool newModelMatch = connectionHasModelMatch && teamraceHasModelMatch;
-    uint32_t events = eventFired[coreMulti];
-    eventFired[coreMulti] = 0;
+    uint32_t events = eventMailbox.take(coreMulti);
     bool handleEvents = events != 0 || lastModelMatch[coreMulti] != newModelMatch;
     lastModelMatch[coreMulti] = newModelMatch;
 
@@ -197,9 +217,8 @@ void devicesUpdate(unsigned long now)
     xSemaphoreTake(semCore0Begin, portMAX_DELAY);
     devicesStart();
     xSemaphoreGive(semCore0Complete);
-    // No longer need the complete semaphore, use it as an indicator all setup has completed
-    vSemaphoreDelete(semCore0Complete);
-    semCore0Complete = nullptr;
+    // The semaphore is not deleted: CORE 1 is still inside xSemaphoreTake() on it when the give returns
+    core0SetupComplete = true;
     for (;;)
     {
         int delay = _devicesUpdate(millis());
