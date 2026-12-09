@@ -14,6 +14,7 @@
 #include "msp.h"
 #include "msptypes.h"
 #include "options.h"
+#include "rxSerialProtocol.h"
 
 #include "rx-serial/SerialIO.h"
 #include "rx-serial/SerialNOOP.h"
@@ -102,6 +103,10 @@ PFD PFDloop;
 Crc2Byte ota_crc;
 ELRS_EEPROM eeprom;
 RxConfig config;
+// What the primary UART runs: the configured protocol, or MAVLink while the TX is in MAVLink mode
+static RxSerialProtocol<RxConfig> serialProtocol(config);
+// Set in the radio ISR when the TX's link mode changed the protocol in force, handled in the main loop
+static volatile bool serialProtocolChangePending;
 
 CRSFRouter crsfRouter;
 RXEndpoint crsfReceiver;
@@ -170,8 +175,6 @@ bool doStartTimer = false;
 ///////////////////////////////////////////////
 
 static bool alreadyTLMresp = false;
-// The serial protocol in use before the TX switched us to MAVLink, restored when it switches back
-static eSerialProtocol protocolBeforeMavlink = PROTOCOL_CRSF;
 
 //////////////////////////////////////////////////////////////
 
@@ -216,6 +219,11 @@ extern void setWifiUpdateModeLinkActive();
 uint8_t getLq()
 {
     return LQCalc.getLQ();
+}
+
+eSerialProtocol getSerialProtocolInForce()
+{
+    return serialProtocol.inForce();
 }
 
 bool getGpsTelemetry(gps_telemetry_t &out)
@@ -965,7 +973,7 @@ static void ICACHE_RAM_ATTR ProcessRfPacket_DataUl(OTA_Packet_s const * const ot
         packageIndex = otaPktPtr->full.data_ul.packageIndex;
         payload = otaPktPtr->full.data_ul.payload;
         dataLen = sizeof(otaPktPtr->full.data_ul.payload);
-        if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+        if (serialProtocol.txIsMavlink())
         {
             DataDlSender.ConfirmCurrentPayload(otaPktPtr->full.data_ul.stubbornAck);
         }
@@ -975,7 +983,7 @@ static void ICACHE_RAM_ATTR ProcessRfPacket_DataUl(OTA_Packet_s const * const ot
         packageIndex = otaPktPtr->std.data_ul.packageIndex;
         payload = otaPktPtr->std.data_ul.payload;
         dataLen = sizeof(otaPktPtr->std.data_ul.payload);
-        if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+        if (serialProtocol.txIsMavlink())
         {
             DataDlSender.ConfirmCurrentPayload(otaPktPtr->std.data_ul.stubbornAck);
         }
@@ -1057,17 +1065,11 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
     DBGW('s');
 #endif
 
-    if (otaSync->otaProtocol == TX_MAVLINK_MODE)
+    // The TX's link mode decides if the UART runs MAVLink. It is not a config change: the
+    // configured protocol stays what the user chose, see RxSerialProtocol
+    if (serialProtocol.syncReceived(otaSync->otaProtocol == TX_MAVLINK_MODE))
     {
-        if (config.GetSerialProtocol() != PROTOCOL_MAVLINK)
-        {
-            protocolBeforeMavlink = config.GetSerialProtocol();
-        }
-        config.SetSerialProtocol(PROTOCOL_MAVLINK);
-    }
-    else if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
-    {
-        config.SetSerialProtocol(protocolBeforeMavlink);
+        serialProtocolChangePending = true;
     }
 
     if (isDualRadio())
@@ -1309,43 +1311,44 @@ static void setupSerial()
         serialIO = new SerialNOOP();
         return;
     }
-    if (config.GetSerialProtocol() == PROTOCOL_CRSF || config.GetSerialProtocol() == PROTOCOL_INVERTED_CRSF || firmwareOptions.is_airport)
+    const eSerialProtocol protocol = serialProtocol.inForce();
+    if (protocol == PROTOCOL_CRSF || protocol == PROTOCOL_INVERTED_CRSF || firmwareOptions.is_airport)
     {
         serialBaud = firmwareOptions.uart_baud;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_SBUS || config.GetSerialProtocol() == PROTOCOL_DJI_RS_PRO)
+    else if (protocol == PROTOCOL_SBUS || protocol == PROTOCOL_INVERTED_SBUS || protocol == PROTOCOL_DJI_RS_PRO)
     {
         sbusSerialOutput = true;
         serialBaud = 100000;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_SUMD)
+    else if (protocol == PROTOCOL_SUMD)
     {
         sumdSerialOutput = true;
         serialBaud = 115200;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+    else if (protocol == PROTOCOL_MAVLINK)
     {
         mavlinkSerialOutput = true;
         serialBaud = 460800;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_MSP_DISPLAYPORT)
+    else if (protocol == PROTOCOL_MSP_DISPLAYPORT)
     {
         serialBaud = 115200;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_HOTT_TLM)
+    else if (protocol == PROTOCOL_HOTT_TLM)
     {
         hottTlmSerial = true;
         serialBaud = 19200;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_SCORPION_TLM)
+    else if (protocol == PROTOCOL_SCORPION_TLM)
     {
         serialBaud = 38400;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_GPS)
+    else if (protocol == PROTOCOL_GPS)
     {
         serialBaud = 115200;
     }
-    bool invert = config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_CRSF || config.GetSerialProtocol() == PROTOCOL_DJI_RS_PRO;
+    bool invert = protocol == PROTOCOL_SBUS || protocol == PROTOCOL_INVERTED_CRSF || protocol == PROTOCOL_DJI_RS_PRO;
 
 #if defined(PLATFORM_ESP8266)
     SerialConfig serialConfig = SERIAL_8N1;
@@ -1402,11 +1405,11 @@ static void setupSerial()
         serialMavlink = new SerialMavlink(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
         serialIO = serialMavlink;
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_MSP_DISPLAYPORT)
+    else if (protocol == PROTOCOL_MSP_DISPLAYPORT)
     {
         serialIO = new SerialDisplayport(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_GPS)
+    else if (protocol == PROTOCOL_GPS)
     {
         // Serial(0) is always assigned in a way that it uses two pins, only Serial1 is allowed to not have both RX/TX
         const int8_t gpsTxPin = (GPIO_PIN_RCSIGNAL_TX == UNDEF_PIN) ? U0TXD_GPIO_NUM : GPIO_PIN_RCSIGNAL_TX;
@@ -1416,7 +1419,7 @@ static void setupSerial()
     {
         serialIO = new SerialHoTT_TLM(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
     }
-    else if (config.GetSerialProtocol() == PROTOCOL_SCORPION_TLM)
+    else if (protocol == PROTOCOL_SCORPION_TLM)
     {
         serialIO = new SerialScorpion_TLM(SERIAL_PROTOCOL_TX, SERIAL_PROTOCOL_RX);
     }
@@ -2009,10 +2012,18 @@ static void updateSwitchMode()
 
 static void CheckConfigChangePending()
 {
-    if (config.IsModified() && !InBindingMode && connectionState < NO_CONFIG_SAVE_STATES)
+    // The TX entering or leaving MAVLink mode changes no config, but the serial port is set up
+    // again for it the same way as for a new protocol in the config, with the link down
+    const bool serialProtocolChanged = serialProtocolChangePending;
+    if ((config.IsModified() || serialProtocolChanged) && !InBindingMode && connectionState < NO_CONFIG_SAVE_STATES)
     {
         LostConnection(false);
         uint32_t changes = config.Commit();
+        if (serialProtocolChanged)
+        {
+            serialProtocolChangePending = false;
+            changes |= EVENT_CONFIG_SERIAL_CHANGE;
+        }
         devicesTriggerEvent(changes);
         LbtEnableIfRequired();
         Radio.RXnb();

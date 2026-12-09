@@ -25,6 +25,9 @@ void SetSyncSpam();
 #if defined(TARGET_RX)
 #include "gpsTelemetry.h"
 uint8_t getLq();
+// The protocol the primary UART runs now: the configured one, or MAVLink while the TX is in MAVLink mode.
+// The config only tells what the user chose
+eSerialProtocol getSerialProtocolInForce();
 // Fills out with a snapshot of the GPS driver state, or returns false if no GPS is running
 bool getGpsTelemetry(gps_telemetry_t &out);
 #endif

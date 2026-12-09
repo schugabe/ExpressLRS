@@ -8,6 +8,7 @@
 #include "crsf_protocol.h"
 #include "device.h"
 #include "devWIFI.h"
+#include "rxtx_intf.h"
 
 #define NO_SERIALIO_INTERVAL 1000
 
@@ -60,7 +61,7 @@ void ICACHE_RAM_ATTR crsfRCFrameMissed()
 
 static uint8_t getSerial0Protocol()
 {
-    return config.GetSerialProtocol();
+    return getSerialProtocolInForce();
 }
 
 #if defined(PLATFORM_ESP32)
@@ -92,7 +93,7 @@ static int event(devserial_ctx_t *ctx)
 {
     bool restartTimeout = false;
 
-    // The serial protocol changed and has been committed to config, replace the SerialIO.
+    // The serial protocol changed (new config committed, or the TX changed its link mode), replace the SerialIO.
     // timeout() may have stopped itself if the old SerialIO sends RC frames itself, so
     // restart it for the new one
     const uint8_t protocol = ctx->getProtocol();

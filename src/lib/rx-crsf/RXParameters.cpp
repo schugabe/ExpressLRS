@@ -677,7 +677,8 @@ static void updateBindModeLabel()
 
 void RXEndpoint::updateParameters()
 {
-  setTextSelectionValue(&luaSerialProtocol, config.GetSerialProtocol());
+  // Shows what the UART runs, which is MAVLink for as long as the TX is in MAVLink mode
+  setTextSelectionValue(&luaSerialProtocol, getSerialProtocolInForce());
 #if defined(PLATFORM_ESP32)
   if (RX_HAS_SERIAL1)
   {
@@ -725,7 +726,7 @@ void RXEndpoint::updateParameters()
   setTextSelectionValue(&luaBindStorage, config.GetBindStorage());
   updateBindModeLabel();
 
-  if (config.GetSerialProtocol() == PROTOCOL_MAVLINK)
+  if (getSerialProtocolInForce() == PROTOCOL_MAVLINK)
   {
     setUint8Value(&luaSourceSysId, config.GetSourceSysId() == 0 ? 255 : config.GetSourceSysId());  //display Source sysID if 0 display 255 to mimic logic in SerialMavlink.cpp
     setUint8Value(&luaTargetSysId, config.GetTargetSysId() == 0 ? 1 : config.GetTargetSysId());  //display Target sysID if 0 display 1 to mimic logic in SerialMavlink.cpp

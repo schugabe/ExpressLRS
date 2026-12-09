@@ -60,20 +60,17 @@ static int analogRead(int pin)
     return value;
 }
 
-// Only GetSerialProtocol() is used, so stand in for the RX config object
-static struct
+// Stands in for rx_main: the protocol the primary UART runs
+static eSerialProtocol serialProtocolInForce = PROTOCOL_CRSF;
+eSerialProtocol getSerialProtocolInForce()
 {
-    eSerialProtocol protocol = PROTOCOL_CRSF;
-    eSerialProtocol GetSerialProtocol() const { return protocol; }
-} fakeConfig;
-#define config fakeConfig
+    return serialProtocolInForce;
+}
 
 // devAnalogVbat is receiver-only code; enable it just for the module itself
 #define TARGET_RX 1
 #include "../../lib/AnalogVbat/devAnalogVbat.cpp"
 #undef TARGET_RX
-
-#undef config
 
 // ---- Test helpers ----
 
@@ -147,7 +144,7 @@ void setUp()
     setAdc(0);
     connectionState = connected;
     crsfBatterySensorDetected = false;
-    fakeConfig.protocol = PROTOCOL_CRSF;
+    serialProtocolInForce = PROTOCOL_CRSF;
 
     connector.frames.clear();
     AnalogVbat_device.start();
